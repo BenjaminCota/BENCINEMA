@@ -1,0 +1,6 @@
+{
+  "name": "Cine Imperial - Sala Clásica",
+  "description": "Experiencia cinematográfica de época inspirada en las salas de cine doradas. Cartelera, taquilla, fichas de películas, reseñas y registro seguro de cinéfilos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

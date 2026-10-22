@@ -1,0 +1,81 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Outfit', sans-serif;
+    --font-sans: 'Plus Jakarta Sans', sans-serif;
+    --lb-bg: #14181c;
+    --lb-surface: #1b2228;
+    --lb-surface-hover: #232b33;
+    --lb-border: #2c3440;
+    --lb-green: #00e054;
+    --lb-blue: #40bcf4;
+    --lb-orange: #ff8000;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #14181c;
+    color: #9ab;
+    overflow-x: hidden;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+/* Letterboxd-style rating stars and glow */
+.text-lb-green {
+  color: #00e054;
+}
+
+.bg-lb-green {
+  background-color: #00e054;
+}
+
+.border-lb-green {
+  border-color: #00e054;
+}
+
+.text-lb-blue {
+  color: #40bcf4;
+}
+
+.text-lb-orange {
+  color: #ff8000;
+}
+
+/* Letterboxd poster hover effect */
+.lb-poster-card {
+  position: relative;
+  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s ease, border-color 0.2s ease;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid #232a32;
+}
+
+.lb-poster-card:hover {
+  transform: translateY(-4px) scale(1.02);
+  border-color: #00e054;
+  box-shadow: 0 10px 25px -5px rgba(0, 224, 84, 0.15), 0 8px 10px -6px rgba(0, 0, 0, 0.5);
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #14181c;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2c3440;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #445566;
+}
