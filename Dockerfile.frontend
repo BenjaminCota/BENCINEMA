@@ -1,0 +1,17 @@
+# BENCINEMA — Frontend (React + Vite)
+# Corre el dev server de Vite escuchando en 0.0.0.0 para que sea accesible
+# desde fuera del contenedor (ver vite.config.ts: server.host/port/proxy).
+FROM oven/bun:1-alpine
+
+WORKDIR /app
+
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
+
+COPY vite.config.ts tsconfig.json index.html ./
+COPY public ./public
+COPY src ./src
+
+EXPOSE 5173
+
+CMD ["bun", "x", "vite", "--host", "0.0.0.0", "--port", "5173"]

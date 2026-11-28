@@ -1,0 +1,16 @@
+# BENCINEMA — Backend (Express + TypeScript)
+# Expone únicamente /api/* (SERVE_FRONTEND=false en docker-compose.yml);
+# el frontend vive en su propio contenedor (ver Dockerfile.frontend).
+FROM oven/bun:1-alpine
+
+WORKDIR /app
+
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
+
+COPY server.ts ./
+COPY supabase-schema.sql ./
+
+EXPOSE 3000
+
+CMD ["bun", "server.ts"]

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
 import { createClient } from '@supabase/supabase-js';
+import { Pool } from 'pg';
 
 dotenv.config();
 
@@ -24,18 +25,28 @@ const PORT = Number(process.env.PORT) || 3000;
 const SESSION_SECRET = requireEnv('SESSION_SECRET');
 const MOVIE_API_KEY = process.env.MOVIE_API_KEY;
 
+// When running the Docker Compose stack, only /api/* is mounted here — the
+// frontend is a separate container serving the Vite dev server.
+const SERVE_FRONTEND = process.env.SERVE_FRONTEND !== 'false';
+
+// Local PostgreSQL Connection (used by the Docker Compose "db" container so the
+// app does not depend on Supabase cloud to demonstrate volume persistence).
+const DATABASE_URL = process.env.DATABASE_URL;
+const pgPool = DATABASE_URL ? new Pool({ connectionString: DATABASE_URL }) : null;
+
 // Supabase Connection Configuration
-const SUPABASE_URL =
-  process.env.SUPABASE_URL ||
-  process.env.NEXT_PUBLIC_SUPABASE_URL;
+const rawSupabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
+const rawSupabaseAnonKey = process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
 
-const SUPABASE_ANON_KEY =
-  process.env.SUPABASE_ANON_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
-
-if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
-  throw new Error('Faltan SUPABASE_URL o SUPABASE_ANON_KEY en el entorno.');
+if (!DATABASE_URL && (!rawSupabaseUrl || !rawSupabaseAnonKey)) {
+  throw new Error('Debe configurar DATABASE_URL (PostgreSQL local) o SUPABASE_URL/SUPABASE_ANON_KEY en el entorno.');
 }
+
+// Placeholder values let the Supabase client construct without crashing when
+// only the local Postgres container (DATABASE_URL) is configured; every call
+// site already falls back gracefully if these requests fail.
+const SUPABASE_URL = rawSupabaseUrl || 'http://localhost:54321';
+const SUPABASE_ANON_KEY = rawSupabaseAnonKey || 'local-docker-placeholder-key';
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
@@ -116,6 +127,82 @@ function verifyToken(token: string): string | null {
   } catch {
     return null;
   }
+}
+
+// Resolve a stored user profile by email, preferring the local Postgres
+// container (Docker persistence demo), then Supabase, then the in-memory map.
+async function findProfileByEmail(normalizedEmail: string): Promise<User | null> {
+  if (pgPool) {
+    try {
+      const { rows } = await pgPool.query(
+        'SELECT id, name, email, password_hash, salt, role, favorite_genres, avatar_color, created_at FROM profiles WHERE email = $1',
+        [normalizedEmail]
+      );
+      if (rows[0]) return mapDbRowToUser(rows[0]);
+    } catch (err) {
+      console.warn('[Postgres Profile Lookup Warn]', err);
+    }
+  } else {
+    try {
+      const { data } = await supabase.from('profiles').select('*').eq('email', normalizedEmail).maybeSingle();
+      if (data) return mapDbRowToUser(data);
+    } catch {
+      // Fall through to in-memory check below
+    }
+  }
+
+  for (const u of users.values()) {
+    if (u.email.toLowerCase() === normalizedEmail) return u;
+  }
+  return null;
+}
+
+async function insertProfile(user: User): Promise<void> {
+  if (pgPool) {
+    try {
+      await pgPool.query(
+        `INSERT INTO profiles (id, name, email, password_hash, salt, role, avatar_color, favorite_genres, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT (id) DO NOTHING`,
+        [user.id, user.name, user.email, user.passwordHash, user.salt, user.role, user.avatarColor, user.favoriteGenres, user.registeredAt]
+      );
+    } catch (err) {
+      console.warn('[Postgres Profile Insert Warn]', err);
+    }
+    return;
+  }
+
+  try {
+    await supabase.from('profiles').insert([
+      {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        password_hash: user.passwordHash,
+        salt: user.salt,
+        role: user.role,
+        avatar_color: user.avatarColor,
+        favorite_genres: user.favoriteGenres,
+        created_at: user.registeredAt,
+      },
+    ]);
+  } catch (supabaseError) {
+    console.warn('[Supabase Profiles Insert Warn]', supabaseError);
+  }
+}
+
+function mapDbRowToUser(row: any): User {
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    passwordHash: row.password_hash,
+    salt: row.salt,
+    role: row.role || 'cinefilo',
+    favoriteGenres: row.favorite_genres || ['Cine General'],
+    registeredAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+    avatarColor: row.avatar_color || '#00e054',
+  };
 }
 
 // Types
@@ -518,29 +605,43 @@ reviews.push(
 
 // Security & API Status endpoint
 app.get('/api/health', async (_req: Request, res: Response) => {
-  let supabaseConnected = false;
-  let supabaseMessage = 'Conectado a cliente Supabase';
+  let dbConnected = false;
+  let dbMessage = 'Conectado a cliente Supabase';
+  let dbProvider = 'Supabase PostgreSQL';
+  let dbTarget: string = SUPABASE_URL;
 
-  try {
-    const { error } = await supabase.from('movies').select('id').limit(1);
-    if (!error) {
-      supabaseConnected = true;
-      supabaseMessage = 'Tablas de Supabase activas y sincronizadas';
-    } else {
-      supabaseMessage = `Cliente listo (${error.message || 'Tablas pendientes de ejecutar en SQL Editor'})`;
+  if (pgPool) {
+    dbProvider = 'PostgreSQL (contenedor Docker local)';
+    dbTarget = DATABASE_URL!.replace(/:[^:@]+@/, ':****@');
+    try {
+      await pgPool.query('SELECT 1');
+      dbConnected = true;
+      dbMessage = 'Conectado al contenedor de PostgreSQL y tabla profiles lista.';
+    } catch (err: any) {
+      dbMessage = `No se pudo conectar a PostgreSQL local (${err.message || 'error desconocido'})`;
     }
-  } catch {
-    supabaseMessage = 'Esperando ejecución del script SQL en Supabase';
+  } else {
+    try {
+      const { error } = await supabase.from('movies').select('id').limit(1);
+      if (!error) {
+        dbConnected = true;
+        dbMessage = 'Tablas de Supabase activas y sincronizadas';
+      } else {
+        dbMessage = `Cliente listo (${error.message || 'Tablas pendientes de ejecutar en SQL Editor'})`;
+      }
+    } catch {
+      dbMessage = 'Esperando ejecución del script SQL en Supabase';
+    }
   }
 
   res.json({
     status: 'online',
     app: 'BENCINEMA — Plataforma Cinéfila',
     database: {
-      provider: 'Supabase PostgreSQL',
-      url: SUPABASE_URL,
-      connected: supabaseConnected,
-      message: supabaseMessage,
+      provider: dbProvider,
+      url: dbTarget,
+      connected: dbConnected,
+      message: dbMessage,
     },
     security: {
       headersActive: true,
@@ -684,30 +785,13 @@ app.post('/api/auth/register', rateLimiter, async (req: Request, res: Response) 
 
   const normalizedEmail = email.trim().toLowerCase();
 
-  // Check if exists in Supabase
-  try {
-    const { data: existingUser } = await supabase
-      .from('profiles')
-      .select('id')
-      .eq('email', normalizedEmail)
-      .maybeSingle();
-
-    if (existingUser) {
-      return res.status(400).json({
-        success: false,
-        errors: { email: 'Este correo electrónico ya se encuentra registrado.' },
-      });
-    }
-  } catch {
-    // If Supabase not queried, check local cache
-    for (const u of users.values()) {
-      if (u.email.toLowerCase() === normalizedEmail) {
-        return res.status(400).json({
-          success: false,
-          errors: { email: 'Este correo electrónico ya se encuentra registrado.' },
-        });
-      }
-    }
+  // Check if the email already exists (Postgres local, Supabase, or memory)
+  const existingUser = await findProfileByEmail(normalizedEmail);
+  if (existingUser) {
+    return res.status(400).json({
+      success: false,
+      errors: { email: 'Este correo electrónico ya se encuentra registrado.' },
+    });
   }
 
   // Hashear contraseña con PBKDF2
@@ -728,24 +812,8 @@ app.post('/api/auth/register', rateLimiter, async (req: Request, res: Response) 
     avatarColor: randomColor,
   };
 
-  // Save to Supabase profiles
-  try {
-    await supabase.from('profiles').insert([
-      {
-        id: newUser.id,
-        name: newUser.name,
-        email: newUser.email,
-        password_hash: newUser.passwordHash,
-        salt: newUser.salt,
-        role: newUser.role,
-        avatar_color: newUser.avatarColor,
-        favorite_genres: newUser.favoriteGenres,
-        created_at: newUser.registeredAt,
-      },
-    ]);
-  } catch (supabaseError) {
-    console.warn('[Supabase Profiles Insert Warn]', supabaseError);
-  }
+  // Persist profile (Postgres local in Docker, or Supabase otherwise)
+  await insertProfile(newUser);
 
   // Also maintain in-memory cache for speed and reliability
   users.set(newUser.id, newUser);
@@ -783,41 +851,11 @@ app.post('/api/auth/login', rateLimiter, async (req: Request, res: Response) => 
   }
 
   const normalizedEmail = String(email).trim().toLowerCase();
-  let matchedUser: User | undefined;
 
-  // Try Supabase first
-  try {
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('email', normalizedEmail)
-      .maybeSingle();
-
-    if (profile) {
-      matchedUser = {
-        id: profile.id,
-        name: profile.name,
-        email: profile.email,
-        passwordHash: profile.password_hash,
-        salt: profile.salt,
-        role: profile.role || 'cinefilo',
-        favoriteGenres: profile.favorite_genres || ['Cine General'],
-        registeredAt: profile.created_at,
-        avatarColor: profile.avatar_color || '#00e054',
-      };
-      users.set(matchedUser.id, matchedUser);
-    }
-  } catch {
-    // Supabase query failed; fall back to in-memory
-  }
-
-  if (!matchedUser) {
-    for (const u of users.values()) {
-      if (u.email.toLowerCase() === normalizedEmail) {
-        matchedUser = u;
-        break;
-      }
-    }
+  // Resolve from Postgres local, Supabase, or memory (in that priority)
+  const matchedUser = (await findProfileByEmail(normalizedEmail)) || undefined;
+  if (matchedUser) {
+    users.set(matchedUser.id, matchedUser);
   }
 
   if (!matchedUser) {
@@ -1182,26 +1220,31 @@ app.get('/api/activity', async (_req: Request, res: Response) => {
   });
 });
 
-// Mount Vite in development or serve static in production
+// Mount Vite in development or serve static in production. Skipped entirely
+// when SERVE_FRONTEND=false (the Docker backend container): the frontend is
+// then a separate container and this app only exposes /api/*.
 async function startServer() {
   const isDev = process.env.NODE_ENV !== 'production';
 
-  if (isDev) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
-    });
+  if (SERVE_FRONTEND) {
+    if (isDev) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      app.use(express.static(path.resolve(__dirname, 'dist')));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+      });
+    }
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[BENCINEMA Server] Ejecutando en http://0.0.0.0:${PORT} con Supabase (${SUPABASE_URL})`);
+    const dbInfo = pgPool ? 'PostgreSQL local (Docker)' : `Supabase (${SUPABASE_URL})`;
+    console.log(`[BENCINEMA Server] Ejecutando en http://0.0.0.0:${PORT} con ${dbInfo}`);
   });
 }
 
